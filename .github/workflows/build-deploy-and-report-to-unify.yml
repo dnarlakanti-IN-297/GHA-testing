@@ -1,17 +1,17 @@
 # Report a GitHub Actions run to CloudBees Unify with plain curl (no marketplace actions).
-# Tested 2026-11-17 in a personal repo against a throwaway component (success and simulated failure).
 #
 # BEFORE YOU RUN
-#  1. Create a component in Unify for this repo and put its id in COMPONENT_ID below.
-#  2. The environment named in ENVIRONMENT must already exist in Unify (the API cannot create it).
-#  3. Store a Unify token in the repository secret UNIFY_TOKEN. Never paste it into the file.
-#  4. Replace the two PLACEHOLDER steps. The build step must set VERSION, IMAGE_URL and IMAGE_DIGEST.
-#  5. Remove the TEST ONLY simulate_failure input and env line.
+#  1. COMPONENT_ID and ENVIRONMENT below must match an existing Unify component and environment.
+#  2. Store a Unify token in the repository secret UNIFY_TOKEN. Never paste it into the file.
+#  3. Replace the two PLACEHOLDER steps. The build step must set VERSION, IMAGE_URL and IMAGE_DIGEST.
+#  4. Remove the TEST ONLY simulate_failure input and env line when done testing.
 #
-# NOT TESTED: inside the customer's GitHub org and policy, real image digests, or other environments.
+# NOT TESTED: real image digests, other environments, customer GitHub org policy.
 # Known issue: the "View build in GitHub" link in Unify is wrong for API-created runs.
-# Unify steps use continue-on-error so a Unify problem does not fail the build. Remove it for strict mode.
+# Unify steps use continue-on-error so a Unify problem does not fail the build (lenient mode).
+# A missing UNIFY_TOKEN only skips Unify reporting (warning). Remove continue-on-error for strict mode.
 # For Flow metrics, the Jira key must be in the commit message.
+# UNIFY_TOKEN is scoped to the Unify steps only, not the whole job.
 
 name: build-deploy-and-report-to-unify
 on:
@@ -21,6 +21,18 @@ on:
         description: "Fail the build step on purpose to test the FAILED status"
         type: boolean
         default: false
+      security_file:
+        description: "Path (in the repo) of a security scan report to upload to Unify. Empty = skip"
+        type: string
+        default: "snyk.sarif"
+      security_scanner:
+        description: "Scanner name shown in Unify (e.g. snyk, trivy)"
+        type: string
+        default: "snyk"
+      security_format:
+        description: "Report format. Only 'sarif' is shown in the API docs sample"
+        type: string
+        default: "sarif"
 
 permissions:
   contents: read
@@ -28,32 +40,42 @@ permissions:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       API: https://api.cloudbees.io
-      COMPONENT_ID: <unify component id for this repo>
-      ENVIRONMENT: <existing unify environment name>
-      UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
+      COMPONENT_ID: 9a904d85-0046-4e9b-9d72-b2f8dbb47f9f
+      ENVIRONMENT: test
       SIMULATE_FAILURE: ${{ inputs.simulate_failure }}     # TEST ONLY
     steps:
       - uses: actions/checkout@v4
 
       - name: Unify - prepare helper
+        continue-on-error: true
+        env:
+          UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
         run: |
-          test -n "$UNIFY_TOKEN" || { echo "Secret UNIFY_TOKEN is not set"; exit 1; }
+          if [ -z "$UNIFY_TOKEN" ]; then
+            echo "::warning::Secret UNIFY_TOKEN is not set; skipping Unify reporting"
+            exit 0
+          fi
           cat > "$RUNNER_TEMP/unify.sh" <<'EOF'
           # usage: unify METHOD PATH JSON  -> prints the response body, fails on HTTP 4xx/5xx
           unify() {
             local out code
-            out="$(curl -sS -w '\n%{http_code}' -X "$1" "$API$2" \
+            out="$(curl -sS --connect-timeout 10 --max-time 30 -w '\n%{http_code}' -X "$1" "$API$2" \
               -H "Authorization: Bearer $UNIFY_TOKEN" -H "Content-Type: application/json" -d "$3")"
             code="${out##*$'\n'}"; out="${out%$'\n'*}"
             if [ "$code" -ge 400 ]; then echo "Unify HTTP $code: $out" >&2; return 1; fi
             printf '%s' "$out"
           }
           EOF
+          echo "UNIFY_ENABLED=true" >> "$GITHUB_ENV"
 
       - name: Unify - create run
+        if: env.UNIFY_ENABLED == 'true'
         continue-on-error: true
+        env:
+          UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/unify.sh"
@@ -73,7 +95,8 @@ jobs:
               trigger:$trig, actorName:$actor, status:"STARTED", startedAt:$now, commitSha:$sha,
               commitMessage:$msg}')"
           RESP="$(unify POST "/v4/components/$COMPONENT_ID/runs" "$BODY")"
-          echo "RUN_ID=$(echo "$RESP" | jq -r .runId)" >> "$GITHUB_ENV"
+          RUN_ID="$(printf '%s' "$RESP" | jq -er .runId)"
+          echo "RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
 
       - name: Build and push image (PLACEHOLDER)
         run: |
@@ -85,6 +108,8 @@ jobs:
       - name: Unify - register build artifact
         if: env.RUN_ID != ''
         continue-on-error: true
+        env:
+          UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/unify.sh"
@@ -94,12 +119,40 @@ jobs:
               repositoryUrl:$repo, commit:$sha, ref:$ref}]}')"
           unify POST "/v4/components/$COMPONENT_ID/runs/$RUN_ID/artifacts" "$BODY"
 
+      - name: Unify - upload security results
+        if: env.RUN_ID != '' && inputs.security_file != ''
+        continue-on-error: true
+        env:
+          UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
+          SEC_FILE: ${{ inputs.security_file }}
+          SEC_SCANNER: ${{ inputs.security_scanner }}
+          SEC_FORMAT: ${{ inputs.security_format }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$SEC_FILE" ]; then
+            echo "::warning::Security report '$SEC_FILE' not found; skipping upload"
+            exit 0
+          fi
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          META="$(jq -n --arg f "$(basename "$SEC_FILE")" --arg s "$SEC_SCANNER" --arg fmt "$SEC_FORMAT" --arg now "$NOW" \
+            '{body:{securityResults:[{file:$f, scanner:$s, format:$fmt, generatedAt:$now}]}}')"
+          # multipart upload: 'file' part + 'metadata' JSON part (do not include 'report' in metadata)
+          out="$(curl -sS --connect-timeout 10 --max-time 120 -w '\n%{http_code}' -X POST \
+            "$API/v4/components/$COMPONENT_ID/runs/$RUN_ID/security-results" \
+            -H "Authorization: Bearer $UNIFY_TOKEN" \
+            --form "file=@$SEC_FILE" --form-string "metadata=$META")"
+          code="${out##*$'\n'}"; body="${out%$'\n'*}"
+          echo "Unify HTTP $code: $body"
+          [ "$code" -lt 400 ]
+
       - name: Deploy (PLACEHOLDER)
         run: echo "deploying $IMAGE_URL to $ENVIRONMENT"
 
       - name: Unify - report deployment
         if: env.RUN_ID != ''
         continue-on-error: true
+        env:
+          UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/unify.sh"
@@ -111,6 +164,8 @@ jobs:
       - name: Unify - attach evidence (optional)
         if: env.RUN_ID != ''
         continue-on-error: true
+        env:
+          UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/unify.sh"
@@ -122,6 +177,7 @@ jobs:
         if: always() && env.RUN_ID != ''
         continue-on-error: true
         env:
+          UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
           JOB_STATUS: ${{ job.status }}
         run: |
           set -euo pipefail
