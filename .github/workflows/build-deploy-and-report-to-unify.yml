@@ -1,0 +1,136 @@
+# Report a GitHub Actions run to CloudBees Unify with plain curl (no marketplace actions).
+# Tested 2026-11-17 in a personal repo against a throwaway component (success and simulated failure).
+#
+# BEFORE YOU RUN
+#  1. Create a component in Unify for this repo and put its id in COMPONENT_ID below.
+#  2. The environment named in ENVIRONMENT must already exist in Unify (the API cannot create it).
+#  3. Store a Unify token in the repository secret UNIFY_TOKEN. Never paste it into the file.
+#  4. Replace the two PLACEHOLDER steps. The build step must set VERSION, IMAGE_URL and IMAGE_DIGEST.
+#  5. Remove the TEST ONLY simulate_failure input and env line.
+#
+# NOT TESTED: inside the customer's GitHub org and policy, real image digests, or other environments.
+# Known issue: the "View build in GitHub" link in Unify is wrong for API-created runs.
+# Unify steps use continue-on-error so a Unify problem does not fail the build. Remove it for strict mode.
+# For Flow metrics, the Jira key must be in the commit message.
+
+name: build-deploy-and-report-to-unify
+on:
+  workflow_dispatch:
+    inputs:
+      simulate_failure:          # TEST ONLY
+        description: "Fail the build step on purpose to test the FAILED status"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    env:
+      API: https://api.cloudbees.io
+      COMPONENT_ID: <unify component id for this repo>
+      ENVIRONMENT: <existing unify environment name>
+      UNIFY_TOKEN: ${{ secrets.UNIFY_TOKEN }}
+      SIMULATE_FAILURE: ${{ inputs.simulate_failure }}     # TEST ONLY
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unify - prepare helper
+        run: |
+          test -n "$UNIFY_TOKEN" || { echo "Secret UNIFY_TOKEN is not set"; exit 1; }
+          cat > "$RUNNER_TEMP/unify.sh" <<'EOF'
+          # usage: unify METHOD PATH JSON  -> prints the response body, fails on HTTP 4xx/5xx
+          unify() {
+            local out code
+            out="$(curl -sS -w '\n%{http_code}' -X "$1" "$API$2" \
+              -H "Authorization: Bearer $UNIFY_TOKEN" -H "Content-Type: application/json" -d "$3")"
+            code="${out##*$'\n'}"; out="${out%$'\n'*}"
+            if [ "$code" -ge 400 ]; then echo "Unify HTTP $code: $out" >&2; return 1; fi
+            printf '%s' "$out"
+          }
+          EOF
+
+      - name: Unify - create run
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/unify.sh"
+          case "$GITHUB_EVENT_NAME" in
+            push) TRIGGER=PUSH ;;
+            pull_request) TRIGGER=PULL_REQUEST ;;
+            schedule) TRIGGER=SCHEDULE ;;
+            *) TRIGGER=WORKFLOW_DISPATCH ;;
+          esac
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          COMMIT_MSG="$(git log -1 --pretty=%B)"   # Jira key for Flow metrics must be in this message
+          BODY="$(jq -n --arg ref "$GITHUB_REF" --arg wf "$GITHUB_WORKFLOW" --argjson num "$GITHUB_RUN_NUMBER" \
+            --argjson att "$GITHUB_RUN_ATTEMPT" --arg msg "$COMMIT_MSG" \
+            --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg actor "$GITHUB_ACTOR" --arg now "$NOW" --arg sha "$GITHUB_SHA" --arg trig "$TRIGGER" \
+            '{scmRef:$ref, workflowName:$wf, runNumber:$num, runAttempt:$att, toolType:"GITHUB", url:$url,
+              trigger:$trig, actorName:$actor, status:"STARTED", startedAt:$now, commitSha:$sha,
+              commitMessage:$msg}')"
+          RESP="$(unify POST "/v4/components/$COMPONENT_ID/runs" "$BODY")"
+          echo "RUN_ID=$(echo "$RESP" | jq -r .runId)" >> "$GITHUB_ENV"
+
+      - name: Build and push image (PLACEHOLDER)
+        run: |
+          if [ "$SIMULATE_FAILURE" = "true" ]; then echo "simulated failure"; exit 1; fi
+          echo "VERSION=1.0.$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+          echo "IMAGE_URL=https://registry.example.invalid/app:1.0.$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+          echo "IMAGE_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000" >> "$GITHUB_ENV"
+
+      - name: Unify - register build artifact
+        if: env.RUN_ID != ''
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/unify.sh"
+          BODY="$(jq -n --arg v "$VERSION" --arg url "$IMAGE_URL" --arg dg "$IMAGE_DIGEST" \
+            --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
+            '{artifacts:[{name:"app-image", version:$v, url:$url, type:"container", digest:$dg,
+              repositoryUrl:$repo, commit:$sha, ref:$ref}]}')"
+          unify POST "/v4/components/$COMPONENT_ID/runs/$RUN_ID/artifacts" "$BODY"
+
+      - name: Deploy (PLACEHOLDER)
+        run: echo "deploying $IMAGE_URL to $ENVIRONMENT"
+
+      - name: Unify - report deployment
+        if: env.RUN_ID != ''
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/unify.sh"
+          BODY="$(jq -n --arg env "$ENVIRONMENT" --arg v "$VERSION" --arg url "$IMAGE_URL" --arg dg "$IMAGE_DIGEST" \
+            '{environment:$env, artifactReferences:[{name:"app-image", version:$v, url:$url,
+              type:"container", digest:$dg}]}')"
+          unify POST "/v4/components/$COMPONENT_ID/runs/$RUN_ID/deployments" "$BODY"
+
+      - name: Unify - attach evidence (optional)
+        if: env.RUN_ID != ''
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/unify.sh"
+          BODY="$(jq -n --arg link "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{evidences:[{format:"markdown", content:("# Build and deploy\nGitHub Actions run: " + $link)}]}')"
+          unify POST "/v4/components/$COMPONENT_ID/runs/$RUN_ID/evidences" "$BODY"
+
+      - name: Unify - set final run status
+        if: always() && env.RUN_ID != ''
+        continue-on-error: true
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/unify.sh"
+          case "$JOB_STATUS" in
+            success) STATUS=SUCCEEDED ;;
+            cancelled) STATUS=ABORTED ;;
+            *) STATUS=FAILED ;;
+          esac
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          BODY="$(jq -n --arg s "$STATUS" --arg now "$NOW" '{status:$s, endedAt:$now}')"
+          unify PATCH "/v4/components/$COMPONENT_ID/runs/$RUN_ID" "$BODY"
